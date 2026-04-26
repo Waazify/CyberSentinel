@@ -5,7 +5,6 @@ import { tool } from '@langchain/core/tools';
 import { createReactAgent } from '@langchain/langgraph/prebuilt';
 import { MemorySaver } from '@langchain/langgraph';
 import { z } from 'zod';
-import * as crypto from 'crypto';
 import { VectorstoreService } from '../vectorstore/vectorstore.service';
 
 // ── Tools ────────────────────────────────────────────────────────────────────
@@ -63,28 +62,69 @@ const analyzeLogEntry = tool(
   { name: 'analyze_log_entry', description: 'Analyze a raw log entry to identify attack patterns and IoCs.', schema: z.object({ log_line: z.string().describe('Raw log line from any system log') }) },
 );
 
-function hashDomain(d: string): number { return parseInt(crypto.createHash('md5').update(d).digest('hex').slice(0, 8), 16); }
-
 const securityScoreChecker = tool(
   async ({ domain }: { domain: string }) => {
-    let d = domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split(/[/?#]/)[0];
+    const d = domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split(/[/?#]/)[0];
     if (!d || d.length < 3 || !d.includes('.')) return `Invalid domain: '${domain}'`;
-    const known: Record<string, any> = {
-      'google.com': { grade: 'A+', score: 96, https: true, hsts: true, csp: true, dnssec: true, dmarc: true, spf: true, dkim: true, vulns: [] },
-      'example.com': { grade: 'B', score: 72, https: true, hsts: false, csp: false, dnssec: false, dmarc: true, spf: true, dkim: false, vulns: ['Missing HSTS', 'No CSP', 'DNSSEC not enabled'] },
-    };
-    const p = known[d] ?? (() => {
-      const s = hashDomain(d);
-      const https = !!((s >> 0) & 1) || !!((s >> 3) & 1);
-      const hsts = https && !!((s >> 1) & 1), csp = !!((s >> 2) & 1), dnssec = !!((s >> 6) & 1), dmarc = !!((s >> 7) & 1), spf = !!((s >> 8) & 1) || dmarc, dkim = !!((s >> 9) & 1);
-      let score = (https ? 25 : 0) + (hsts ? 15 : 0) + (csp ? 12 : 0) + (dnssec ? 10 : 0) + (dmarc ? 10 : 0) + (spf ? 8 : 0) + (dkim ? 7 : 0);
-      const grade = score >= 90 ? 'A+' : score >= 80 ? 'A' : score >= 70 ? 'B' : score >= 60 ? 'C' : score >= 50 ? 'D' : 'F';
-      const vulns = [...(!https ? ['No HTTPS'] : []), ...(!hsts ? ['Missing HSTS'] : []), ...(!csp ? ['No CSP'] : []), ...(!dnssec ? ['DNSSEC not configured'] : []), ...(!dmarc ? ['No DMARC'] : [])];
-      return { grade, score, https, hsts, csp, dnssec, dmarc, spf, dkim, vulns };
-    })();
-    return [`SECURITY POSTURE: ${d}`, `Grade: ${p.grade} | Score: ${p.score}/100`, `HTTPS: ${p.https ? '✓' : '✗'} | HSTS: ${p.hsts ? '✓' : '✗'} | CSP: ${p.csp ? '✓' : '✗'}`, `DNSSEC: ${p.dnssec ? '✓' : '✗'} | SPF: ${p.spf ? '✓' : '✗'} | DKIM: ${p.dkim ? '✓' : '✗'} | DMARC: ${p.dmarc ? '✓' : '✗'}`, p.vulns?.length ? `\nWeaknesses:\n  - ${p.vulns.join('\n  - ')}` : '\nNo significant weaknesses detected.'].join('\n');
+
+    const dns = await import('node:dns/promises');
+
+    const [headersResult, spf, dmarc, dkim] = await Promise.all([
+      // Live HTTPS check + security headers
+      (async () => {
+        try {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 7000);
+          const res = await fetch(`https://${d}`, { method: 'HEAD', signal: ctrl.signal, redirect: 'follow' });
+          clearTimeout(t);
+          return {
+            https: true,
+            hsts: res.headers.has('strict-transport-security'),
+            csp: res.headers.has('content-security-policy'),
+          };
+        } catch {
+          return { https: false, hsts: false, csp: false };
+        }
+      })(),
+      // SPF — DNS TXT on the apex domain
+      dns.resolveTxt(d).then(r => r.flat().some(s => s.startsWith('v=spf1'))).catch(() => false),
+      // DMARC — DNS TXT on _dmarc.<domain>
+      dns.resolveTxt(`_dmarc.${d}`).then(r => r.flat().some(s => s.startsWith('v=DMARC1'))).catch(() => false),
+      // DKIM — probe common selectors
+      Promise.allSettled(
+        ['google', 'default', 'mail', 'selector1', 'selector2', 'k1', 'dkim'].map((sel) =>
+          dns.resolveTxt(`${sel}._domainkey.${d}`),
+        ),
+      ).then((results) =>
+        results.some((r) => r.status === 'fulfilled' && (r.value as string[][]).flat().some((v) => v.includes('v=DKIM1'))),
+      ),
+    ]);
+
+    const { https, hsts, csp } = headersResult;
+    const score = (https ? 30 : 0) + (hsts ? 20 : 0) + (csp ? 15 : 0) + (spf ? 12 : 0) + (dmarc ? 13 : 0) + (dkim ? 10 : 0);
+    const grade = score >= 90 ? 'A+' : score >= 80 ? 'A' : score >= 70 ? 'B' : score >= 60 ? 'C' : score >= 50 ? 'D' : 'F';
+    const vulns = [
+      ...(!https ? ['No HTTPS — traffic is unencrypted'] : []),
+      ...(!hsts ? ['Missing HSTS — downgrade attacks possible'] : []),
+      ...(!csp ? ['No Content-Security-Policy — XSS risk elevated'] : []),
+      ...(!spf ? ['No SPF record — email spoofing risk'] : []),
+      ...(!dmarc ? ['No DMARC record — domain can be used for phishing'] : []),
+      ...(!dkim ? ['No DKIM record found (common selectors checked)'] : []),
+    ];
+
+    return [
+      `SECURITY POSTURE: ${d}`,
+      `Grade: ${grade} | Score: ${score}/100`,
+      `HTTPS: ${https ? '✓' : '✗'} | HSTS: ${hsts ? '✓' : '✗'} | CSP: ${csp ? '✓' : '✗'}`,
+      `SPF: ${spf ? '✓' : '✗'} | DKIM: ${dkim ? '✓' : '✗'} | DMARC: ${dmarc ? '✓' : '✗'}`,
+      vulns.length ? `\nWeaknesses:\n  - ${vulns.join('\n  - ')}` : '\nNo significant weaknesses detected.',
+    ].join('\n');
   },
-  { name: 'security_score_checker', description: 'Assess security posture of a domain: HTTPS, headers, DNS, email auth.', schema: z.object({ domain: z.string().describe('Domain name or URL') }) },
+  {
+    name: 'security_score_checker',
+    description: 'Check live security posture of a domain: HTTPS availability, security headers (HSTS, CSP), and DNS email authentication records (SPF, DMARC, DKIM).',
+    schema: z.object({ domain: z.string().describe('Domain name or URL') }),
+  },
 );
 
 // ── System prompt ────────────────────────────────────────────────────────────
